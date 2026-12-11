@@ -363,3 +363,174 @@ def test_a_jar_cannot_choose_where_its_schema_is_written(tmp_path):
     kept = schema_path(tmp_path / "cache", learn_from_jar(path).version_id, path)
     assert kept.parent == tmp_path / "cache" / "schemas"
     assert "/" not in kept.name and kept.resolve().parent == kept.parent.resolve()
+
+
+#: an advancement as vanilla writes them: a translated title, recipe rewards,
+#: item predicates with `items` only
+ADVANCEMENT = {
+    "parent": "minecraft:story/root",
+    "display": {
+        "icon": {"id": "minecraft:stone"},
+        "title": {"translate": "advancements.story.mine_stone.title"},
+        "description": {"translate": "advancements.story.mine_stone.description"},
+        "frame": "task",
+    },
+    "criteria": {
+        "got": {
+            "trigger": "minecraft:inventory_changed",
+            "conditions": {"items": [{"items": "minecraft:stone"}]},
+        }
+    },
+    "requirements": [["got"]],
+    "rewards": {"recipes": ["minecraft:stone_bricks"]},
+}
+#: the only vanilla recipe result with components: one component, everywhere
+STEW = {
+    "type": "minecraft:crafting_shapeless",
+    "ingredients": ["minecraft:bowl"],
+    "result": {
+        "id": "minecraft:suspicious_stew",
+        "components": {"minecraft:suspicious_stew_effects": [{"id": "minecraft:speed"}]},
+    },
+}
+
+
+@pytest.fixture
+def format_jar(tmp_path):
+    """A jar whose files use only part of what their format allows."""
+    path = tmp_path / "minecraft-26.3-client.jar"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("version.json", json.dumps({"id": "26.3"}))
+        for index in range(MANY):
+            archive.writestr(f"data/minecraft/advancement/a{index}.json", json.dumps(ADVANCEMENT))
+            archive.writestr(f"data/minecraft/recipe/stew{index}.json", json.dumps(STEW))
+    return path
+
+
+def _reported(schema, content, folder):
+    """Warnings and errors; notes on optional fields left out are not claims."""
+    return [issue for issue in schema.check(content, folder) if issue.severity != "info"]
+
+
+def test_what_the_format_allows_is_not_reported(format_jar, tmp_path):
+    """Issue minecode-mcp#24: a field vanilla's own files do not use is not a
+    mistake when the format defines it. A text component may be a string,
+    components are keyed by component ids, an item predicate may test
+    `components` and `predicates`, and an advancement may reward a function."""
+    schema = learn_from_jar(format_jar)
+    advancement = {
+        "display": {
+            "icon": {"id": "minecraft:redstone", "count": 1, "components": {"item_name": "x"}},
+            "title": "Redstone Additions Core",
+            "description": [{"text": "Discover ", "color": "gray"}, "it"],
+            "frame": "task",
+        },
+        "criteria": {
+            "a": {
+                "trigger": "minecraft:inventory_changed",
+                "conditions": {
+                    "items": [
+                        {
+                            "items": "minecraft:bat_spawn_egg",
+                            "components": {"custom_data": {"ra": {"alarm": True}}},
+                        },
+                        {
+                            "items": "minecraft:firework_star",
+                            "predicates": {"minecraft:custom_data": {"ra": {"lens": True}}},
+                        },
+                    ]
+                },
+            }
+        },
+        "requirements": [["a"]],
+        "rewards": {"function": "ra:tools/clipboard/on_use"},
+    }
+    assert _reported(schema, advancement, "advancement") == []
+    recipe = {
+        "type": "minecraft:crafting_shapeless",
+        "ingredients": ["minecraft:paper"],
+        "result": {
+            "id": "minecraft:paper",
+            "count": 1,
+            "components": {"item_model": "minecraft:paper", "item_name": "Clipboard"},
+        },
+    }
+    assert _reported(schema, recipe, "recipe") == []
+    # a schema read back from the cache allows the same
+    kept = save_schema(schema, tmp_path / "kept.json")
+    assert _reported(load_schema(kept), advancement, "advancement") == []
+
+
+def test_mistakes_in_format_shapes_are_still_reported(format_jar):
+    schema = learn_from_jar(format_jar)
+    typo = json.loads(json.dumps(ADVANCEMENT))
+    typo["display"]["title"] = {"translate": "x", "colr": "red"}
+    typo["display"]["titel"] = "x"
+    typo["criteria"]["got"]["conditions"]["items"][0]["item"] = "minecraft:stone"
+    typo["rewards"]["functoin"] = "ra:x"
+    found = {(issue.kind, issue.where) for issue in schema.check(typo, "advancement")}
+    assert found == {
+        ("unknown-field", "display.title.colr"),
+        ("unknown-field", "display.titel"),
+        ("unknown-field", "criteria.got.conditions.items[0].item"),
+        ("unknown-field", "rewards.functoin"),
+    }
+    typo = json.loads(json.dumps(ADVANCEMENT))
+    typo["display"]["title"] = 5
+    assert [issue.kind for issue in schema.check(typo, "advancement")] == ["wrong-kind"]
+
+
+def test_ids_of_a_registry_keyed_map_are_known_from_any_place(tmp_path):
+    """26.3 entity predicates are maps of namespaced sub-predicates: an id
+    vanilla writes in an advancement is valid in an enchantment's predicate
+    too, while an id no vanilla file writes is still reported."""
+    path = tmp_path / "minecraft-26.3-client.jar"
+    advancement = {
+        "criteria": {
+            "a": {
+                "trigger": "minecraft:tick",
+                "conditions": {
+                    "player": {
+                        "minecraft:flags": {"is_on_ground": True},
+                        "minecraft:type_specific/player": {"gamemode": ["creative"]},
+                    }
+                },
+            }
+        }
+    }
+    enchantment = {
+        "description": {"translate": "enchantment.x"},
+        "effects": {
+            "minecraft:tick": [
+                {
+                    "effect": {"type": "minecraft:run_function", "function": "x:y"},
+                    "requirements": {
+                        "condition": "minecraft:entity_properties",
+                        "entity": "this",
+                        "predicate": {"minecraft:flags": {"is_in_water": True}},
+                    },
+                }
+            ]
+        },
+    }
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("version.json", json.dumps({"id": "26.3"}))
+        for index in range(MANY):
+            archive.writestr(f"data/minecraft/advancement/a{index}.json", json.dumps(advancement))
+            archive.writestr(f"data/minecraft/enchantment/e{index}.json", json.dumps(enchantment))
+    schema = learn_from_jar(path)
+    mine = json.loads(json.dumps(enchantment))
+    predicate = mine["effects"]["minecraft:tick"][0]["requirements"]["predicate"]
+    predicate["minecraft:type_specific/player"] = {"gamemode": ["survival"]}
+    assert _reported(schema, mine, "enchantment") == []
+    predicate["minecraft:flgas"] = {}
+    assert [issue.where for issue in _reported(schema, mine, "enchantment")] == [
+        "effects.minecraft:tick[0].requirements.predicate.minecraft:flgas"
+    ]
+
+
+def test_every_recipe_type_may_set_show_notification(jar):
+    """26.x reads `show_notification` on every recipe type (Recipe.CommonInfo)."""
+    schema = learn_from_jar(jar)
+    smelting = dict(SMELTING, show_notification=False)
+    assert _reported(schema, smelting, "recipe") == []
