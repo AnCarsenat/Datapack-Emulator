@@ -114,6 +114,88 @@ WRITTEN_AT_DEFAULT = frozenset(
         "below_top",
     }
 )
+#: maps keyed by a data component id (an item stack's ``components``, an item
+#: predicate's ``components`` and ``predicates``): each component has a codec
+#: of its own and vanilla writes only a handful, so nothing below is checked
+COMPONENT_MAPS = frozenset({"components", "predicates"})
+#: the keys of a text component written as an object. A place where vanilla
+#: writes only these holds a text component, which may also be a plain string
+#: or a list, and may use keys vanilla never writes (click and hover events)
+TEXT_KEYS = frozenset(
+    {
+        "text",
+        "translate",
+        "fallback",
+        "with",
+        "score",
+        "selector",
+        "separator",
+        "keybind",
+        "nbt",
+        "interpret",
+        "source",
+        "block",
+        "entity",
+        "storage",
+        "object",
+        "sprite",
+        "atlas",
+        "player",
+        "hat",
+        "type",
+        "color",
+        "font",
+        "bold",
+        "italic",
+        "underlined",
+        "strikethrough",
+        "obfuscated",
+        "shadow_color",
+        "insertion",
+        "click_event",
+        "hover_event",
+        "clickEvent",
+        "hoverEvent",
+        "extra",
+    }
+)
+#: shapes the format defines in many places, told apart by their fields: when
+#: a place holds the marker and nothing outside the set, the whole set may be
+#: written there, though vanilla's own files use only part of it
+FORMAT_SHAPES = (
+    # an item predicate: `items`, with an exact `components` match or
+    # `predicates` sub-predicates (1.20.5+)
+    ("items", frozenset({"items", "count", "components", "predicates"})),
+    # an item stack: a recipe's result, an advancement's icon
+    ("id", frozenset({"id", "count", "components"})),
+)
+#: fields of a folder's format that vanilla's own files do not use, by where
+#: they are (a path of field names from the top of the file). Where the place
+#: dispatches on a kind, the fields are added to every kind
+FORMAT_FIELDS: dict[str, dict[tuple[str, ...], frozenset[str]]] = {
+    # 26.x reads it on every recipe type (`Recipe.CommonInfo`); vanilla writes
+    # it on one shaped recipe only. An older version reads it on shaped
+    # recipes only, so there a shapeless one with it is no longer reported
+    "recipe": {(): frozenset({"show_notification"})},
+    "advancement": {
+        (): frozenset(
+            {"parent", "display", "criteria", "requirements", "rewards", "sends_telemetry_event"}
+        ),
+        ("rewards",): frozenset({"experience", "recipes", "loot", "function"}),
+        ("display",): frozenset(
+            {
+                "icon",
+                "title",
+                "description",
+                "frame",
+                "background",
+                "show_toast",
+                "announce_to_chat",
+                "hidden",
+            }
+        ),
+    },
+}
 #: how many different names a field must hold before it is read as a map
 MAP_NAMES = 8
 #: how many files must agree before "it is always this kind" is said at all
@@ -372,6 +454,9 @@ class Schema:
     #: folders vanilla writes no files of: their shapes were collected from
     #: inside other files, so their count is of objects, not files
     collected: set[str] = field(default_factory=set)
+    #: every namespaced field name a vanilla file writes, in any folder: the
+    #: ids of a map keyed by a registry (an entity predicate's sub-predicates)
+    namespaced: set[str] = field(default_factory=set, compare=False, repr=False)
 
     def counts(self, folder: str) -> str:
         """ "file(s)" or "object(s)": what the number for that folder counts."""
@@ -389,9 +474,9 @@ class Schema:
         if isinstance(content, list) and "a list" not in shape.kinds:
             # a predicate or item modifier file may hold one or several
             for index, item in enumerate(content):
-                _check(item, shape, f"[{index}]", issues, self.version_id)
+                _check(item, shape, f"[{index}]", issues, self.version_id, self.namespaced)
             return issues
-        _check(content, shape, "", issues, self.version_id)
+        _check(content, shape, "", issues, self.version_id, self.namespaced)
         return issues
 
     # -- saving ------------------------------------------------------------
@@ -416,6 +501,7 @@ class Schema:
             name: Shape.from_dict(held) for name, held in (data.get("folders") or {}).items()
         }
         schema.collected = {str(name) for name in (data.get("collected") or [])}
+        add_format_fields(schema)
         return schema
 
 
@@ -457,10 +543,93 @@ def _at(where: str, step: str) -> str:
     return f"{where}.{step}" if where else step
 
 
-def _check(value: Any, shape: Shape, where: str, issues: list[Issue], version_id: str) -> None:
+def _is_text_component(shape: Shape) -> bool:
+    """Whether vanilla writes a text component here: objects whose keys are
+    all text component keys, one of them the text itself."""
+    names = set(shape.fields)
+    return (
+        "an object" in shape.kinds
+        and bool(names & {"text", "translate"})
+        and names <= TEXT_KEYS
+        and not shape.dispatch
+    )
+
+
+def _format_known(shape: Shape) -> set[str]:
+    """The fields the format allows in a shape vanilla only partly uses."""
+    names = set(shape.fields)
+    for marker, allowed in FORMAT_SHAPES:
+        if marker in names and names <= allowed:
+            return set(allowed)
+    return set()
+
+
+def add_format_fields(schema: Schema) -> None:
+    """Make known the fields of ``FORMAT_FIELDS`` vanilla's files leave out.
+    Each is added never seen, so it is neither required nor kind-checked."""
+    for folder, places in FORMAT_FIELDS.items():
+        top = schema.folders.get(folder)
+        if top is None:
+            continue
+        for path, names in places.items():
+            shape: Shape | None = top
+            for step in path:
+                shape = shape.fields.get(step) if shape is not None else None
+            if shape is None:
+                continue
+            for place in list(shape.variants.values()) or [shape]:
+                for name in names:
+                    place.fields.setdefault(name, Shape())
+    schema.namespaced = set()
+    for top in schema.folders.values():
+        _namespaced(top, schema.namespaced)
+
+
+def _namespaced(shape: Shape, into: set[str], depth: int = 0) -> None:
+    if depth >= WALK_DEPTH:
+        return
+    for name, child in shape.fields.items():
+        if ":" in name:
+            into.add(name)
+        _namespaced(child, into, depth + 1)
+    for child in shape.variants.values():
+        _namespaced(child, into, depth + 1)
+    if shape.items is not None:
+        _namespaced(shape.items, into, depth + 1)
+
+
+def _check(
+    value: Any,
+    shape: Shape,
+    where: str,
+    issues: list[Issue],
+    version_id: str,
+    namespaced: set[str] | frozenset[str] = frozenset(),
+) -> None:
     held = kind_of(value)
     if shape.truncated:
         return  # learning stopped above here: nothing below it is known
+    if _is_text_component(shape):
+        # a text component may be a string, a list or an object, with keys
+        # vanilla's own files never write: only its kind is a claim
+        if held not in ("text", "a list", "an object") and shape.seen >= KIND_EVIDENCE:
+            issues.append(
+                Issue(
+                    "wrong-kind",
+                    where,
+                    f"is {held}; a text component is text, a list or an object",
+                )
+            )
+        elif isinstance(value, dict):
+            for name in sorted(set(value) - TEXT_KEYS):
+                issues.append(
+                    Issue(
+                        "unknown-field",
+                        _at(where, name),
+                        "a text component has no such key",
+                    )
+                )
+        return
     if shape.kinds and held not in shape.kinds and shape.seen >= KIND_EVIDENCE:
         issues.append(
             Issue(
@@ -498,10 +667,15 @@ def _check(value: Any, shape: Shape, where: str, issues: list[Issue], version_id
             # so only what they hold is worth checking
             values = inner.values_shape()
             for name, held_value in value.items():
-                _check(held_value, values, _at(where, name), issues, version_id)
+                _check(held_value, values, _at(where, name), issues, version_id, namespaced)
             return
         if inner.seen >= ENOUGH and inner.fields:
-            for name in sorted(set(value) - inner.known()):
+            # a map keyed by a registry (every name here is an id): an id
+            # vanilla writes in another place is one the registry has
+            keyed = all(":" in name for name in inner.fields)
+            for name in sorted(set(value) - inner.known() - _format_known(inner)):
+                if keyed and name in namespaced:
+                    continue
                 issues.append(
                     Issue(
                         "unknown-field",
@@ -534,12 +708,14 @@ def _check(value: Any, shape: Shape, where: str, issues: list[Issue], version_id
                         )
                     )
         for name, held_value in value.items():
+            if name in COMPONENT_MAPS and isinstance(held_value, dict):
+                continue  # keyed by component ids, each with its own codec
             child = inner.fields.get(name)
             if child is not None:
-                _check(held_value, child, _at(where, name), issues, version_id)
+                _check(held_value, child, _at(where, name), issues, version_id, namespaced)
     elif isinstance(value, list) and shape.items is not None:
         for index, item in enumerate(value):
-            _check(item, shape.items, f"{where}[{index}]", issues, version_id)
+            _check(item, shape.items, f"{where}[{index}]", issues, version_id, namespaced)
 
 
 # ---------------------------------------------------------------------------
@@ -628,6 +804,7 @@ def learn_from_jar(jar_path: Path | str, folders: tuple[str, ...] = LEARNED) -> 
             schema.folders[folder].merge(collected)
         else:
             schema.folders[folder] = collected
+    add_format_fields(schema)
     log.info(
         "schema for %s: %s",
         schema.version_id,
